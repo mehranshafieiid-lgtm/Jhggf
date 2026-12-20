@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ساخت پلی‌لیست اسپاتیفای</title>
+<style>
+  :root { --bg:#121212; --card:#1e1e1e; --fg:#f1f1f1; --muted:#9a9a9a; --green:#1db954; --line:#333; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:24px 14px; background:var(--bg); color:var(--fg); font-family: Tahoma, "Segoe UI", sans-serif; }
+  .wrap { max-width:640px; margin:0 auto; }
+  h1 { font-size:22px; margin:0 0 16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:14px; }
+  .card h2 { font-size:15px; margin:0 0 10px; color:var(--green); }
+  label { display:block; font-size:13px; color:var(--muted); margin:8px 0 4px; }
+  input[type=text], input[type=file] { width:100%; padding:10px; border-radius:8px; border:1px solid var(--line); background:#111; color:var(--fg); direction:ltr; text-align:left; }
+  button { background:var(--green); color:#000; border:0; border-radius:20px; padding:10px 22px; font-weight:bold; cursor:pointer; margin-top:10px; font-family:inherit; }
+  button.sec { background:#333; color:var(--fg); }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  code { direction:ltr; display:block; background:#111; padding:8px; border-radius:6px; margin:6px 0; word-break:break-all; user-select:all; text-align:left; font-size:13px; }
+  .bar { height:10px; background:#111; border-radius:5px; overflow:hidden; margin:12px 0 6px; }
+  .bar > div { height:100%; width:0; background:var(--green); transition:width .2s; }
+  #log { max-height:220px; overflow:auto; font-size:12px; direction:ltr; text-align:left; background:#111; border-radius:8px; padding:8px; white-space:pre-wrap; color:var(--muted); }
+  .hidden { display:none; }
+  a { color:var(--green); }
+  ol { padding-right:18px; margin:6px 0; line-height:1.9; font-size:14px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>ساخت پلی‌لیست اسپاتیفای از فایل CSV</h1>
+
+  <div class="card" id="step1">
+    <h2>۱. اتصال به اسپاتیفای</h2>
+    <ol>
+      <li>در <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">developer.spotify.com/dashboard</a> یک app بساز.</li>
+      <li>این آدرس را دقیقاً در قسمت Redirect URIs آن app ذخیره کن:</li>
+    </ol>
+    <code id="redirect"></code>
+    <label for="cid">Client ID (فقط همین، Client secret لازم نیست)</label>
+    <input type="text" id="cid" placeholder="Client ID">
+    <button id="loginBtn">ورود به اسپاتیفای</button>
+  </div>
+
+  <div class="card hidden" id="step2">
+    <h2>۲. انتخاب فایل و ساخت پلی‌لیست</h2>
+    <label for="file">فایل CSV</label>
+    <input type="file" id="file" accept=".csv">
+    <label for="pname">اسم پلی‌لیست</label>
+    <input type="text" id="pname" value="HIPHOP">
+    <button id="startBtn" disabled>شروع</button>
+    <button id="stopBtn" class="sec hidden">توقف</button>
+    <div class="bar"><div id="bar"></div></div>
+    <div id="status" style="font-size:13px;color:var(--muted)"></div>
+    <div id="result" style="margin-top:10px"></div>
+    <button id="dlBtn" class="sec hidden">دانلود لیست پیدانشده‌ها</button>
+  </div>
+
+  <div class="card"><h2>گزارش</h2><div id="log"></div></div>
+</div>
+
+<script>
+const SCOPES = "playlist-modify-private playlist-modify-public";
+const REDIRECT = location.origin + location.pathname;
+const $ = id => document.getElementById(id);
+let token = null, refreshToken = null, rows = [], stopFlag = false, notFound = [];
+
+$("redirect").textContent = location.protocol === "file:"
+  ? "این صفحه با دابل‌کلیک باز شده و کار نمی‌کند. آن را از آدرس http://127.0.0.1:8888/... یا GitHub Pages باز کن."
+  : REDIRECT;
+$("cid").value = localStorage.getItem("sp_cid") || "";
+const log = m => { const l = $("log"); l.textContent += m + "\n"; l.scrollTop = l.scrollHeight; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* ---------- PKCE login ---------- */
+function rand(n) {
+  const a = new Uint8Array(n); crypto.getRandomValues(a);
+  return Array.from(a, x => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[x % 62]).join("");
+}
+const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+$("loginBtn").onclick = async () => {
+  const cid = $("cid").value.trim();
+  if (!cid) return alert("Client ID را وارد کن");
+  if (location.protocol === "file:" || !window.crypto || !crypto.subtle) {
+    return alert("این صفحه باید از آدرس http://127.0.0.1 یا https باز شود، نه مستقیم از فایل.");
+  }
+  localStorage.setItem("sp_cid", cid);
+  const verifier = rand(64);
+  localStorage.setItem("sp_verifier", verifier);
+  const challenge = b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+  const p = new URLSearchParams({
+    client_id: cid, response_type: "code", redirect_uri: REDIRECT,
+    scope: SCOPES, code_challenge_method: "S256", code_challenge: challenge
+  });
+  location.href = "https://accounts.spotify.com/authorize?" + p;
+};
+
+async function tokenRequest(params) {
+  const r = await fetch("https://accounts.spotify.com/api/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(params)
+  });
+  const j = await r.json();
+  if (!j.access_token) throw new Error(JSON.stringify(j));
+  token = j.access_token;
+  if (j.refresh_token) refreshToken = j.refresh_token;
+}
+const exchangeCode = code => tokenRequest({
+  client_id: localStorage.getItem("sp_cid"), grant_type: "authorization_code", code,
+  redirect_uri: REDIRECT, code_verifier: localStorage.getItem("sp_verifier")
+});
+const refreshAccess = () => tokenRequest({
+  client_id: localStorage.getItem("sp_cid"), grant_type: "refresh_token", refresh_token: refreshToken
+});
+
+(async () => {
+  const q = new URLSearchParams(location.search);
+  if (q.get("error")) log("خطا از اسپاتیفای: " + q.get("error"));
+  if (q.get("code")) {
+    try {
+      await exchangeCode(q.get("code"));
+      history.replaceState({}, "", location.pathname);
+      $("step1").classList.add("hidden");
+      $("step2").classList.remove("hidden");
+      log("اتصال برقرار شد.");
+    } catch (e) { log("خطا در ورود: " + e.message); }
+  }
+})();
+
+/* ---------- Spotify API ---------- */
+async function api(path, opt = {}) {
+  let refreshed = false;
+  for (let i = 0; i < 8; i++) {
+    const r = await fetch("https://api.spotify.com/v1" + path, {
+      ...opt,
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }
+    });
+    if (r.status === 429) {
+      const w = (parseInt(r.headers.get("Retry-After")) || 3) + 1;
+      log(`محدودیت سرعت اسپاتیفای، ${w} ثانیه صبر...`);
+      await sleep(w * 1000); continue;
+    }
+    if (r.status === 401) {
+      if (refreshToken && !refreshed) {
+        refreshed = true;
+        try { await refreshAccess(); log("نشست تمدید شد."); continue; } catch (e) { /* fall through */ }
+      }
+      throw new Error("نشست منقضی شد. صفحه را رفرش کن و دوباره وارد شو.");
+    }
+    const text = await r.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { raw: text }; }
+    return { ok: r.ok, status: r.status, data };
+  }
+  throw new Error("تعداد تلاش‌ها تمام شد");
+}
+
+/* ---------- CSV ---------- */
+function parseCSV(text) {
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  const out = []; let row = [], f = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; }
+      else f += c;
+    } else if (c === '"') q = true;
+    else if (c === ",") { row.push(f); f = ""; }
+    else if (c === "\n" || c === "\r") {
+      if (c === "\r" && text[i + 1] === "\n") i++;
+      row.push(f); f = ""; if (row.some(x => x !== "")) out.push(row); row = [];
+    } else f += c;
+  }
+  if (f !== "" || row.length) { row.push(f); if (row.some(x => x !== "")) out.push(row); }
+  return out;
+}
+
+$("file").onchange = async e => {
+  const file = e.target.files[0]; if (!file) return;
+  const data = parseCSV(await file.text());
+  if (!data.length) { log("فایل خالی است."); return; }
+  const head = data[0].map(h => h.trim().toLowerCase());
+  const ti = head.indexOf("title"), ai = head.indexOf("artist");
+  if (ti < 0) { log("ستون Title پیدا نشد."); return; }
+  const seen = new Set(); rows = [];
+  for (const r of data.slice(1)) {
+    const title = (r[ti] || "").trim(), artist = ai >= 0 ? (r[ai] || "").trim() : "";
+    if (!title) continue;
+    const k = (title + "|" + artist).toLowerCase();
+    if (seen.has(k)) continue; seen.add(k);
+    rows.push({ title, artist });
+  }
+  log(`${rows.length} آهنگ یکتا خوانده شد.`);
+  $("startBtn").disabled = !rows.length;
+};
+
+/* ---------- cleaning & matching ---------- */
+function cleanTitle(t) {
+  return t.replace(/\s*-\s*\S+\.(com|ir|net|org)\b.*$/i, "")
+          .replace(/[☆★]/g, "")
+          .replace(/\((feat|ft)\.?[^)]*\)/ig, "")
+          .replace(/"/g, "").trim();
+}
+function firstArtist(a) {
+  if (!a) return "";
+  let x = a.split(/\s*(?:&|\/|,)\s*|\s+(?:ft\.?|feat\.?|featuring)\s+/i)[0];
+  x = x.split(/\s+x\s+/)[0];            // lowercase " x " only, so "Lil Nas X" stays intact
+  return x.replace(/"/g, "").trim();
+}
+const norm = s => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+function titleMatches(name, title) {
+  const a = norm(name), b = norm(title);
+  return !!a && !!b && (a.includes(b) || b.includes(a));
+}
+
+let searchErrors = 0;
+async function search(q) {
+  const r = await api("/search?type=track&limit=5&q=" + encodeURIComponent(q));
+  if (!r.ok) {
+    searchErrors++;
+    if (searchErrors === 1 || searchErrors % 20 === 0) log(`خطای جستجو (${r.status}): ` + JSON.stringify(r.data).slice(0, 200));
+    if (searchErrors >= 15) throw new Error("جستجو مدام خطا می‌دهد. پیام بالا را بخوان (احتمالاً مشکل دسترسی اپ).");
+    return [];
+  }
+  searchErrors = 0;
+  return (r.data.tracks && r.data.tracks.items) || [];
+}
+
+async function findTrack(title, artist) {
+  const a1 = firstArtist(artist);
+  const tries = [];
+  if (a1) tries.push({ q: `track:"${title}" artist:"${a1}"`, strict: false });
+  if (artist) tries.push({ q: `${title} ${artist.replace(/"/g, "")}`, strict: true });
+  if (a1 && a1 !== artist) tries.push({ q: `${title} ${a1}`, strict: true });
+  tries.push({ q: title, strict: true });
+  const seenQ = new Set();
+  for (const t of tries) {
+    if (seenQ.has(t.q)) continue; seenQ.add(t.q);
+    const items = await search(t.q);
+    if (!items.length) continue;
+    if (!t.strict) return items[0].uri;
+    const hit = items.find(it => titleMatches(it.name, title));
+    if (hit) return hit.uri;
+  }
+  return null;
+}
+
+/* ---------- main ---------- */
+$("stopBtn").onclick = () => { stopFlag = true; };
+
+$("startBtn").onclick = async () => {
+  stopFlag = false; notFound = []; searchErrors = 0;
+  $("startBtn").disabled = true; $("stopBtn").classList.remove("hidden");
+  $("dlBtn").classList.add("hidden"); $("result").innerHTML = "";
+  const added = new Set(); let pending = [], addPath = "items", playlistId = null;
+
+  async function flush() {
+    while (pending.length) {
+      const batch = pending.slice(0, 100);
+      const body = JSON.stringify({ uris: batch });
+      let r = await api(`/playlists/${playlistId}/${addPath}`, { method: "POST", body });
+      if (!r.ok && addPath === "items" && (r.status === 404 || r.status === 405)) {
+        addPath = "tracks";
+        r = await api(`/playlists/${playlistId}/tracks`, { method: "POST", body });
+      }
+      if (!r.ok) throw new Error("افزودن آهنگ‌ها ناموفق: " + JSON.stringify(r.data).slice(0, 300));
+      pending = pending.slice(batch.length);
+    }
+  }
+
+  try {
+    log("ساخت پلی‌لیست...");
+    const payload = JSON.stringify({ name: $("pname").value || "HIPHOP", public: false });
+    let pl = await api("/me/playlists", { method: "POST", body: payload });
+    if (!pl.ok && (pl.status === 404 || pl.status === 405)) {
+      const me = await api("/me");
+      if (me.ok) pl = await api(`/users/${me.data.id}/playlists`, { method: "POST", body: payload });
+    }
+    if (!pl.ok) throw new Error("ساخت پلی‌لیست ناموفق: " + JSON.stringify(pl.data).slice(0, 300));
+    playlistId = pl.data.id;
+    const link = pl.data.external_urls && pl.data.external_urls.spotify;
+    if (link) $("result").innerHTML = `<a href="${link}" target="_blank" rel="noopener">باز کردن پلی‌لیست</a>`;
+
+    for (let i = 0; i < rows.length; i++) {
+      if (stopFlag) { log("متوقف شد."); break; }
+      const { title, artist } = rows[i];
+      const uri = await findTrack(cleanTitle(title), artist);
+      if (uri && !added.has(uri)) { added.add(uri); pending.push(uri); }
+      else if (!uri) notFound.push(title + " | " + artist);
+      if (pending.length >= 50) await flush();
+      $("bar").style.width = ((i + 1) / rows.length * 100) + "%";
+      $("status").textContent = `${i + 1} از ${rows.length} بررسی شد، ${added.size} پیدا شد`;
+      await sleep(80);
+    }
+    await flush();
+    log(`پایان. ${added.size} آهنگ اضافه شد، ${notFound.length} آهنگ پیدا نشد.`);
+    $("status").textContent = `انجام شد: ${added.size} آهنگ اضافه شد، ${notFound.length} آهنگ پیدا نشد.`;
+  } catch (e) {
+    log("خطا: " + e.message);
+    if (playlistId && pending.length) { try { await flush(); } catch (_) {} }
+  } finally {
+    if (notFound.length) $("dlBtn").classList.remove("hidden");
+    $("stopBtn").classList.add("hidden");
+    $("startBtn").disabled = false;
+  }
+};
+
+$("dlBtn").onclick = () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([notFound.join("\n")], { type: "text/plain;charset=utf-8" }));
+  a.download = "not_found.txt"; a.click();
+};
+</script>
+</body>
+</html>
